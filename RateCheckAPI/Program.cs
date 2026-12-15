@@ -2,13 +2,17 @@ using RateCheckAPI.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Render передаёт порт через переменную PORT
+var port = Environment.GetEnvironmentVariable("PORT") ?? "8080";
+
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
-builder.Services.AddHttpClient<CurrencyService>(); // <-- добавили
+builder.Services.AddHttpClient<CurrencyService>();
 
 var app = builder.Build();
 
-if (app.Environment.IsDevelopment())
+// Включаем Swagger и в Production, чтобы документация была доступна в облаке
+if (app.Environment.IsDevelopment() || app.Environment.IsProduction())
 {
     app.MapOpenApi();
     app.UseSwaggerUI(options =>
@@ -17,8 +21,9 @@ if (app.Environment.IsDevelopment())
     });
 }
 
-app.UseHttpsRedirection();
+//app.UseHttpsRedirection();
 app.UseAuthorization();
 app.MapControllers();
 
-app.Run();
+// Запуск на нужном адресе и порту
+app.Run($"http://0.0.0.0:{port}");

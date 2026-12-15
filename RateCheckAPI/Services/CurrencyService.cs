@@ -9,7 +9,6 @@ namespace RateCheckAPI.Services
         private DateTime _cacheTime = DateTime.MinValue;
         private readonly TimeSpan _cacheTtl = TimeSpan.FromHours(1);
 
-        // Fallback-курсы, если ЦБ недоступен (чтобы API не падал)
         private readonly Dictionary<string, decimal> _fallbackRates = new()
         {
             { "USD", 90.0m },
@@ -24,13 +23,11 @@ namespace RateCheckAPI.Services
 
         public async Task<Dictionary<string, decimal>> GetRatesAsync()
         {
-            // 1. Если кэш свежий — возвращаем его
             if (_cachedRates.Count > 0 && DateTime.UtcNow - _cacheTime < _cacheTtl)
                 return _cachedRates;
 
             try
             {
-                // 2. Запрос к ЦБ РФ (JSON-зеркало)
                 var url = "https://www.cbr-xml-daily.ru/daily_json.js";
                 var response = await _httpClient.GetAsync(url);
                 response.EnsureSuccessStatusCode();
@@ -46,7 +43,6 @@ namespace RateCheckAPI.Services
                     var code = prop.Name;
                     var value = prop.Value.GetProperty("Value").GetDecimal();
                     var nominal = prop.Value.GetProperty("Nominal").GetDecimal();
-                    // Курс за 1 единицу валюты
                     rates[code] = value / nominal;
                 }
 
@@ -56,7 +52,6 @@ namespace RateCheckAPI.Services
             }
             catch (Exception ex)
             {
-                // 3. Если ЦБ недоступен — возвращаем fallback
                 Console.WriteLine($"[CurrencyService] Ошибка запроса к ЦБ: {ex.Message}. Используем fallback-курсы.");
                 return _fallbackRates;
             }

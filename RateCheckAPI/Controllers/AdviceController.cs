@@ -1,29 +1,76 @@
-﻿using RateCheckAPI.Services;
+﻿using Microsoft.AspNetCore.Mvc;
+using RateCheckAPI.Models;
+using RateCheckAPI.Services;
 
-var builder = WebApplication.CreateBuilder(args);
-
-// Render передаёт порт через переменную PORT
-var port = Environment.GetEnvironmentVariable("PORT") ?? "8080";
-
-builder.Services.AddControllers();
-builder.Services.AddOpenApi();
-builder.Services.AddHttpClient<CurrencyService>();
-
-var app = builder.Build();
-
-// Включаем Swagger и в Production, чтобы документация была доступна в облаке
-if (app.Environment.IsDevelopment() || app.Environment.IsProduction())
+namespace RateCheckAPI.Controllers
 {
-    app.MapOpenApi();
-    app.UseSwaggerUI(options =>
+    [ApiController]
+    [Route("api/[controller]")]
+    public class AdviceController : ControllerBase
     {
-        options.SwaggerEndpoint("/openapi/v1.json", "RateCheckAPI v1");
-    });
+        private readonly CurrencyService _currencyService;
+
+        public AdviceController(CurrencyService currencyService)
+        {
+            _currencyService = currencyService;
+        }
+
+        [HttpGet("rates")]
+        public async Task<IActionResult> GetRates()
+        {
+            var rates = await _currencyService.GetRatesAsync();
+            var supported = new Dictionary<string, decimal>
+            {
+                { "USD", rates.GetValueOrDefault("USD") },
+                { "CNY", rates.GetValueOrDefault("CNY") },
+                { "AED", rates.GetValueOrDefault("AED") }
+            };
+            return Ok(supported);
+        }
+
+        [HttpPost("calculate")]
+        public async Task<IActionResult> Calculate([FromBody] AdviceRequest request)
+        {
+            if (request == null || request.ForeignOffers == null || !request.ForeignOffers.Any())
+                return BadRequest("Некорректные данные запроса.");
+
+            var rates = await _currencyService.GetRatesAsync();
+            var result = new AdviceResult { ItemName = request.ItemName };
+
+            foreach (var offer in request.ForeignOffers)
+            {
+                if (!rates.ContainsKey(offer.Currency))
+                    return BadRequest($"Валюта {offer.Currency} не поддерживается.");
+
+                decimal rate = rates[offer.Currency];
+                decimal priceInRub = offer.Price * rate;
+                decimal savingsPercent = (request.RussiaPrice - priceInRub) / request.RussiaPrice * 100;
+
+                result.Comparison.Add(new CountryComparison
+                {
+                    Country = offer.Country,
+                    PriceRub = Math.Round(priceInRub, 2),
+                    SavingsPercent = Math.Round(savingsPercent, 2)
+                });
+            }
+
+            var sorted = result.Comparison.OrderByDescending(c => c.SavingsPercent).ToList();
+            for (int i = 0; i < sorted.Count; i++)
+                sorted[i].Rank = i + 1;
+            result.Comparison = sorted;
+
+            var best = sorted.First();
+            result.BestCountry = best.Country;
+
+            if (best.SavingsPercent > 0)
+                result.Recommendation = $"Выгоднее всего покупать в {best.Country}. Экономия {best.SavingsPercent}%.";
+            else
+            {
+                result.Recommendation = "Покупка за границей невыгодна, в РФ дешевле.";
+                result.BestCountry = "РФ";
+            }
+
+            return Ok(result);
+        }
+    }
 }
-
-app.UseHttpsRedirection();
-app.UseAuthorization();
-app.MapControllers();
-
-// Запуск на нужном адресе и порту
-app.Run($"http://0.0.0.0:{port}");
