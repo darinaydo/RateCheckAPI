@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using RateCheckAPI.Models;
 using RateCheckAPI.Services;
 
@@ -6,6 +7,7 @@ namespace RateCheckAPI.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
+    [Produces("application/json")]
     public class AdviceController : ControllerBase
     {
         private readonly CurrencyService _currencyService;
@@ -15,7 +17,13 @@ namespace RateCheckAPI.Controllers
             _currencyService = currencyService;
         }
 
+        /// <summary>
+        /// Получить курсы валют
+        /// </summary>
         [HttpGet("rates")]
+        [ProducesResponseType(typeof(Dictionary<string, decimal>), StatusCodes.Status200OK)]
+        [EndpointSummary("Получить курсы валют")]
+        [EndpointDescription("Возвращает актуальные курсы USD, CNY, AED в рублях по данным ЦБ РФ.")]
         public async Task<IActionResult> GetRates()
         {
             var rates = await _currencyService.GetRatesAsync();
@@ -28,7 +36,14 @@ namespace RateCheckAPI.Controllers
             return Ok(supported);
         }
 
+        /// <summary>
+        /// Рассчитать самую выгодную страну для покупки
+        /// </summary>
         [HttpPost("calculate")]
+        [ProducesResponseType(typeof(AdviceResult), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(string), StatusCodes.Status400BadRequest)]
+        [EndpointSummary("Рассчитать выгодную страну для покупки")]
+        [EndpointDescription("Принимает цены в РФ и за рубежом, пересчитывает в рубли, ранжирует страны и возвращает рекомендацию.")]
         public async Task<IActionResult> Calculate([FromBody] AdviceRequest request)
         {
             if (request == null || request.ForeignOffers == null || !request.ForeignOffers.Any())
