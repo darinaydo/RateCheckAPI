@@ -132,6 +132,7 @@ json
 
 text
 dotnet run
+
 3. Откройте в браузере http://localhost:8080/swagger (порт смотрите в консоли).
 
 Развёртывание в облаке (Render)
