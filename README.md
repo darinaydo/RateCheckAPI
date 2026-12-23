@@ -32,29 +32,133 @@
 - **Контейнеризация:** Docker (`Dockerfile`), развёртывание на облачной платформе Render (бесплатный тариф).
 - **Исходный код:** GitHub.
 
-## Инструкции по развёртыванию и запуску
+## Логика взаимодействия компонентов и потоки данных
 
-### Локальный запуск
-1. Установите .NET 10 SDK.
-2. Откройте проект в Visual Studio или в терминале в папке проекта выполните:dotnet run
-3. Откройте в браузере `http://localhost:8080/swagger` (порт смотрите в консоли).
+Система состоит из трёх основных участников:
+1. **Клиент (Frontend / Postman / Swagger UI)** — инициирует запросы к API.
+2. **RateCheckAPI (Backend)** — контроллер `AdviceController` и сервис `CurrencyService`.
+3. **Внешний API ЦБ РФ** (`https://www.cbr-xml-daily.ru/daily_json.js`) — источник курсов валют.
 
-### Развёртывание в облаке (Render)
-1. Репозиторий GitHub подключён к Render как Web Service.
-2. Язык: Docker.
-3. Путь к Dockerfile: `RateCheckAPI/Dockerfile`.
-4. Тариф: Free.
-5. Переменная окружения: `ASPNETCORE_ENVIRONMENT=Production`.
-6. После деплоя сервис доступен по адресу `https://ratecheckapi.onrender.com`.
+Ниже описано, что к чему обращается, какие данные передаются и что возвращается, по каждой функции.
 
-## Тестирование
+### Функция 1. `GET /api/Advice/rates` — получение курсов валют
+1. Клиент отправляет HTTP GET-запрос на `https://ratecheckapi.onrender.com/api/Advice/rates` (без тела запроса и параметров).
+2. Запрос попадает в `AdviceController.GetRates()`.
+3. Контроллер обращается к `CurrencyService.GetRatesAsync()`.
+4. `CurrencyService` проверяет кэш в памяти: если курсы загружены менее часа назад — возвращает их без обращения к ЦБ.
+5. Если кэш устарел или пуст — `CurrencyService` через `HttpClient` отправляет GET-запрос к внешнему API ЦБ РФ: `https://www.cbr-xml-daily.ru/daily_json.js`.
+6. ЦБ РФ возвращает JSON с объектом `Valute`, где для каждой валюты указаны `Value` (стоимость) и `Nominal` (номинал).
+7. `CurrencyService` парсит JSON, вычисляет курс за 1 единицу валюты как `Value / Nominal`, сохраняет результат в кэш и возвращает словарь `Dictionary<string, decimal>` контроллеру.
+8. Контроллер формирует ответ из трёх валют (`USD`, `CNY`, `AED`) и возвращает клиенту HTTP `200 OK` с JSON-словарём, например:
+   ```json
+   { "USD": 83.48, "CNY": 12.39, "AED": 22.73 }
+Если внешний API ЦБ недоступен (таймаут, ошибка сети), CurrencyService перехватывает исключение, пишет сообщение в лог и возвращает fallback-курсы (USD=90.0, CNY=12.5, AED=24.5), чтобы API продолжил работу и не отдавал 500-ю ошибку.
+
+Функция 2. POST /api/Advice/calculate — расчёт выгодной страны
+Клиент отправляет HTTP POST-запрос на https://ratecheckapi.onrender.com/api/Advice/calculate с телом JSON:
+
+json
+{
+  "itemName": "iPhone 15",
+  "russiaPrice": 75000,
+  "foreignOffers": [
+    { "country": "US", "currency": "USD", "price": 800 },
+    { "country": "CN", "currency": "CNY", "price": 5800 },
+    { "country": "AE", "currency": "AED", "price": 3200 }
+  ]
+}
+Запрос попадает в AdviceController.Calculate([FromBody] AdviceRequest request).
+
+Контроллер выполняет валидацию: если request == null, список ForeignOffers пуст или отсутствует — возвращает клиенту HTTP 400 Bad Request с текстом "Некорректные данные запроса.".
+
+Контроллер обращается к CurrencyService.GetRatesAsync() — сценарий тот же, что в функции 1 (кэш → при необходимости запрос к ЦБ РФ → словарь курсов).
+
+Для каждого предложения из ForeignOffers контроллер:
+
+проверяет, есть ли валюта в словаре курсов; если нет — возвращает 400 Bad Request с текстом "Валюта {код} не поддерживается.";
+
+берёт курс валюты из словаря;
+
+пересчитывает цену в рубли: priceInRub = price * rate;
+
+вычисляет процент экономии относительно РФ: savingsPercent = (russiaPrice - priceInRub) / russiaPrice * 100;
+
+добавляет объект CountryComparison (страна, цена в рублях, процент экономии) в список result.Comparison.
+
+Контроллер сортирует Comparison по убыванию SavingsPercent, присваивает каждой стране ранг (Rank = 1, 2, 3...).
+
+Определяется страна-победитель (bestCountry) — первая в отсортированном списке.
+
+Формируется текст рекомендации: если savingsPercent > 0 — "Выгоднее всего покупать в {bestCountry}. Экономия {savingsPercent}%.", иначе — "Покупка за границей невыгодна, в РФ дешевле." и bestCountry = "РФ".
+
+Контроллер возвращает клиенту HTTP 200 OK с JSON-объектом AdviceResult:
+
+json
+{
+  "itemName": "iPhone 15",
+  "bestCountry": "US",
+  "recommendation": "Выгоднее всего покупать в US. Экономия 11.69%.",
+  "comparison": [
+    { "country": "US", "priceRub": 66234.96, "savingsPercent": 11.69, "rank": 1 },
+    { "country": "DE", "priceRub": 67484.45, "savingsPercent": 10.13, "rank": 2 },
+    { "country": "CN", "priceRub": 71675.24, "savingsPercent": 4.43, "rank": 3 }
+  ]
+}
+Потоки данных между компонентами (сводно)
+Клиент → RateCheckAPI: HTTP GET /api/Advice/rates (без тела) и HTTP POST /api/Advice/calculate (JSON с товаром, ценой в РФ и списком зарубежных предложений).
+
+RateCheckAPI → ЦБ РФ: HTTP GET https://www.cbr-xml-daily.ru/daily_json.js (без параметров), ответ — JSON с курсами валют.
+
+RateCheckAPI → Клиент: HTTP 200 с JSON (курсы или результат сравнения) либо HTTP 400 с текстом ошибки при некорректных данных.
+
+Кэш внутри RateCheckAPI: словарь курсов хранится в памяти 1 час; при повторных запросах ЦБ не вызывается.
+
+Обработка ошибок и отказоустойчивость
+Неверный JSON или пустой список стран → 400 Bad Request с понятным сообщением.
+
+Неизвестная валюта → 400 Bad Request с указанием кода валюты.
+
+Недоступность API ЦБ РФ → используется fallback-курс, сервис продолжает отвечать 200 OK.
+
+Таймауты и сетевые ошибки при обращении к ЦБ логируются в консоль приложения.
+
+Инструкции по развёртыванию и запуску
+Локальный запуск
+Установите .NET 10 SDK.
+
+Откройте проект в Visual Studio или в терминале в папке проекта выполните:
+
+text
+dotnet run
+Откройте в браузере http://localhost:8080/swagger (порт смотрите в консоли).
+
+Развёртывание в облаке (Render)
+Репозиторий GitHub подключён к Render как Web Service.
+
+Язык: Docker.
+
+Путь к Dockerfile: RateCheckAPI/Dockerfile.
+
+Тариф: Free.
+
+Переменная окружения: ASPNETCORE_ENVIRONMENT=Production.
+
+После деплоя сервис доступен по адресу https://ratecheckapi.onrender.com.
+
+Тестирование
 API протестировано через Postman:
-- GET `/api/Advice/rates` — возвращает курсы валют (200 OK).
-- POST `/api/Advice/calculate` с корректными данными — возвращает рейтинг стран и рекомендацию (200 OK).
-- POST `/api/Advice/calculate` с пустым списком стран — возвращает 400 Bad Request с сообщением об ошибке.
-- POST `/api/Advice/calculate` с неизвестной валютой — возвращает 400 Bad Request.
 
-## Ссылки
-- Репозиторий GitHub: https://github.com/darinaydo/RateCheckAPI
-- Развёрнутый сервис: https://ratecheckapi.onrender.com
-- Swagger UI: https://ratecheckapi.onrender.com/swagger
+GET /api/Advice/rates — возвращает курсы валют (200 OK).
+
+POST /api/Advice/calculate с корректными данными — возвращает рейтинг стран и рекомендацию (200 OK).
+
+POST /api/Advice/calculate с пустым списком стран — возвращает 400 Bad Request с сообщением об ошибке.
+
+POST /api/Advice/calculate с неизвестной валютой — возвращает 400 Bad Request.
+
+Ссылки
+Репозиторий GitHub: https://github.com/darinaydo/RateCheckAPI
+
+Развёрнутый сервис: https://ratecheckapi.onrender.com
+
+Swagger UI: https://ratecheckapi.onrender.com/swagger
